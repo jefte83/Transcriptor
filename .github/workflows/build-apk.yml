@@ -3,7 +3,11 @@ name: Build APK
 on:
   push:
     branches: [main]
+    tags: ['v*']
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -49,3 +53,13 @@ jobs:
         with:
           name: transcriptor-letras-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publicar release con el APK
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk "transcriptor-letras-${GITHUB_REF_NAME}.apk"
+          gh release create "$GITHUB_REF_NAME" "transcriptor-letras-${GITHUB_REF_NAME}.apk" \
+            --title "Transcriptor de letras ${GITHUB_REF_NAME}" \
+            --notes "APK para Android de la versión ${GITHUB_REF_NAME}."
