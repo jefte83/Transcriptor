@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0b1020">
+<title>Transcriptor de letras</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#0b1020;color:#e8f6ff;min-height:100vh;padding:20px}
+main{max-width:640px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+h1{font-size:22px;margin:8px 0;color:#8ff3ff}
+label.file{display:block;padding:22px;border:2px dashed #38e1ff88;border-radius:16px;text-align:center;cursor:pointer;background:#0f1a3d;word-break:break-all}
+input[type=file]{display:none}
+button{border:0;border-radius:14px;padding:14px;font:700 16px system-ui,sans-serif;color:#0b1020;background:#8ff3ff;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}
+button.sec{background:#ff7ad9}
+#status{font-size:14px;color:#9ab3d6;min-height:20px}
+progress{width:100%;height:14px}
+textarea{width:100%;min-height:320px;border-radius:14px;border:1px solid #1c2b55;background:#0a0f24;color:#e8f6ff;padding:14px;font:15px/1.5 system-ui,sans-serif;resize:vertical}
+.row{display:flex;gap:10px}
+.row button{flex:1}
+small{color:#9ab3d6;line-height:1.4}
+</style>
+</head>
+<body>
+<main>
+  <h1>Transcriptor de letras</h1>
+
+  <label class="file">
+    <span id="fname">Tocá para elegir un archivo de audio (.mp3)</span>
+    <input type="file" id="file" accept=".mp3,audio/mpeg,audio/*">
+  </label>
+
+  <button id="go" disabled>Transcribir</button>
+  <progress id="prog" hidden></progress>
+  <div id="status">Elegí un audio para empezar.</div>
+
+  <textarea id="out" placeholder="La letra va a aparecer acá. Podés corregirla antes de copiarla." spellcheck="false"></textarea>
+
+  <div class="row">
+    <button id="copy" class="sec" disabled>Copiar</button>
+    <button id="dl" class="sec" disabled>Descargar .txt</button>
+  </div>
+
+  <small>La primera vez descarga el modelo de reconocimiento de voz (algunas decenas de MB). Después queda guardado en el navegador. La transcripción se hace en tu dispositivo. Las canciones con voz cantada, mucha música o mezcla fuerte pueden salir con errores: revisá la letra antes de usarla.</small>
+</main>
+
+<script type="module">
+import { pipeline } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
+
+const $ = id => document.getElementById(id);
+const MODEL = 'Xenova/whisper-base';
+let file = null, asr = null, busy = false;
+
+function setStatus(t) { $('status').textContent = t; }
+
+$('file').addEventListener('change', e => {
+  file = e.target.files[0] || null;
+  $('fname').textContent = file ? file.name : 'Tocá para elegir un archivo de audio (.mp3)';
+  $('go').disabled = !file;
+});
+
+async function loadModel() {
+  if (asr) return asr;
+  setStatus('Cargando el modelo...');
+  $('prog').hidden = false;
+  $('prog').value = 0;
+  asr = await pipeline('automatic-speech-recognition', MODEL, {
+    progress_callback: p => {
+      if (p.status === 'progress') {
+        $('prog').value = p.progress;
+        setStatus(`Descargando modelo: ${Math.round(p.progress)}%`);
+      }
+    }
+  });
+  return asr;
+}
+
+// Decodifica el mp3 y lo pasa a mono de 16 kHz, que es lo que espera el modelo.
+async function decodeTo16k(f) {
+  const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  try {
+    const buf = await ctx.decodeAudioData(await f.arrayBuffer());
+    if (buf.numberOfChannels === 1) return buf.getChannelData(0);
+    const a = buf.getChannelData(0), b = buf.getChannelData(1);
+    const mono = new Float32Array(a.length);
+    for (let i = 0; i < a.length; i++) mono[i] = (a[i] + b[i]) / 2;
+    return mono;
+  } finally {
+    ctx.close();
+  }
+}
+
+$('go').addEventListener('click', async () => {
+  if (!file || busy) return;
+  busy = true;
+  $('go').disabled = true;
+  $('copy').disabled = true;
+  $('dl').disabled = true;
+  try {
+    const model = await loadModel();
+
+    setStatus('Leyendo el audio...');
+    const audio = await decodeTo16k(file);
+
+    setStatus('Transcribiendo... puede tardar varios minutos en canciones largas.');
+    $('prog').hidden = false;
+    $('prog').removeAttribute('value'); // barra indeterminada mientras transcribe
+
+    const res = await model(audio, { chunk_length_s: 30, stride_length_s: 5 });
+    const text = (res.text || '').trim();
+    $('out').value = text;
+    $('copy').disabled = !text;
+    $('dl').disabled = !text;
+    setStatus(text ? 'Listo. Revisá y corregí la letra si hace falta.' : 'No se detectó voz en el audio.');
+  } catch (err) {
+    console.error(err);
+    setStatus('Error: ' + (err.message || err));
+  } finally {
+    busy = false;
+    $('go').disabled = !file;
+    $('prog').hidden = true;
+  }
+});
+
+$('copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText($('out').value);
+  } catch (_) {
+    $('out').select();
+    document.execCommand('copy');
+  }
+  setStatus('Letra copiada.');
+});
+
+$('dl').addEventListener('click', () => {
+  const name = (file ? file.name.replace(/\.[^.]+$/, '') : 'letra') + '.txt';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([$('out').value], { type: 'text/plain' }));
+  a.download = name;
+  a.click();
+});
+</script>
+</body>
+</html>
