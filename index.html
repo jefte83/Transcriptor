@@ -4,20 +4,22 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#0b1020">
-<title>Transcriptor de letras</title>
+<title>Transcriptor de letras 2.0</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <style>
 *{box-sizing:border-box}
 body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#0b1020;color:#e8f6ff;min-height:100vh;padding:20px}
 main{max-width:640px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
-h1{font-size:22px;margin:8px 0;color:#8ff3ff}
+h1{font-size:22px;margin:8px 0 0;color:#8ff3ff}
+.ver{font-size:12px;color:#9ab3d6;margin-top:-10px}
 label.file{display:block;padding:22px;border:2px dashed #38e1ff88;border-radius:16px;text-align:center;cursor:pointer;background:#0f1a3d;word-break:break-all}
 input[type=file]{display:none}
 button{border:0;border-radius:14px;padding:14px;font:700 16px system-ui,sans-serif;color:#0b1020;background:#8ff3ff;cursor:pointer}
 button:disabled{opacity:.4;cursor:default}
 button.sec{background:#ff7ad9}
+button.gris{background:#2a3658;color:#e8f6ff}
 #status{font-size:14px;color:#9ab3d6;min-height:20px}
-progress{width:100%;height:14px}
+progress{width:100%;height:16px;accent-color:#8ff3ff}
 textarea{width:100%;min-height:320px;border-radius:14px;border:1px solid #1c2b55;background:#0a0f24;color:#e8f6ff;padding:14px;font:15px/1.5 system-ui,sans-serif;resize:vertical}
 .row{display:flex;gap:10px}
 .row button{flex:1}
@@ -27,24 +29,26 @@ small{color:#9ab3d6;line-height:1.4}
 <body>
 <main>
   <h1>Transcriptor de letras</h1>
+  <div class="ver">Versión 2.0</div>
 
   <label class="file">
-    <span id="fname">Tocá para elegir un archivo de audio (.mp3)</span>
-    <input type="file" id="file" accept=".mp3,audio/mpeg,audio/*">
+    <span id="fname">Tocá para elegir un audio o video (MP3, MP4, M4A, WAV)</span>
+    <input type="file" id="file" accept=".mp3,.mp4,.m4a,.wav,.aac,.ogg,audio/*,video/*">
   </label>
 
   <button id="go" disabled>Transcribir</button>
   <progress id="prog" hidden></progress>
-  <div id="status">Elegí un audio para empezar.</div>
+  <div id="status">Elegí un archivo para empezar.</div>
 
   <textarea id="out" placeholder="La letra va a aparecer acá. Podés corregirla antes de copiarla." spellcheck="false"></textarea>
 
   <div class="row">
     <button id="copy" class="sec" disabled>Copiar</button>
     <button id="dl" class="sec" disabled>Descargar .txt</button>
+    <button id="reset" class="gris">Reiniciar</button>
   </div>
 
-  <small>La primera vez descarga el modelo de reconocimiento de voz (algunas decenas de MB). Después queda guardado en el navegador. La transcripción se hace en tu dispositivo. Las canciones con voz cantada, mucha música o mezcla fuerte pueden salir con errores: revisá la letra antes de usarla.</small>
+  <small>La primera vez descarga el modelo de reconocimiento de voz (algunas decenas de MB). Después queda guardado en el navegador. La transcripción se hace en tu dispositivo. Con voz cantada, mucha música o mezcla fuerte puede haber errores: revisá la letra antes de usarla.</small>
 </main>
 
 <script type="module">
@@ -52,77 +56,129 @@ import { pipeline } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers
 
 const $ = id => document.getElementById(id);
 const MODEL = 'Xenova/whisper-base';
-let file = null, asr = null, busy = false;
+const SR = 16000;          // frecuencia que espera el modelo
+const PARTE = 30;          // segundos por parte
+
+let file = null, asr = null, busy = false, gen = 0;
 
 function setStatus(t) { $('status').textContent = t; }
 
+function setProgress(v) {            // v entre 0 y 1; null = barra animada
+  const p = $('prog');
+  p.hidden = false;
+  if (v == null) { p.removeAttribute('value'); return; }
+  p.max = 100;
+  p.value = Math.round(v * 100);
+}
+function hideProgress() { $('prog').hidden = true; }
+
+function setBusy(b) {
+  busy = b;
+  $('go').disabled = b || !file;
+  $('copy').disabled = b || !$('out').value;
+  $('dl').disabled = b || !$('out').value;
+}
+
 $('file').addEventListener('change', e => {
   file = e.target.files[0] || null;
-  $('fname').textContent = file ? file.name : 'Tocá para elegir un archivo de audio (.mp3)';
-  $('go').disabled = !file;
+  $('fname').textContent = file ? file.name : 'Tocá para elegir un audio o video (MP3, MP4, M4A, WAV)';
+  $('go').disabled = !file || busy;
+  if (file) setStatus('Listo. Tocá Transcribir.');
 });
 
-async function loadModel() {
+async function loadModel(g) {
   if (asr) return asr;
-  setStatus('Cargando el modelo...');
-  $('prog').hidden = false;
-  $('prog').value = 0;
-  asr = await pipeline('automatic-speech-recognition', MODEL, {
+  setStatus('Cargando el modelo de voz...');
+  setProgress(0);
+  const m = await pipeline('automatic-speech-recognition', MODEL, {
     progress_callback: p => {
+      if (g !== gen) return;
       if (p.status === 'progress') {
-        $('prog').value = p.progress;
-        setStatus(`Descargando modelo: ${Math.round(p.progress)}%`);
+        setProgress(p.progress / 100);
+        setStatus(`Descargando el modelo: ${Math.round(p.progress)}%`);
       }
     }
   });
+  asr = m;
   return asr;
 }
 
-// Decodifica el mp3 y lo pasa a mono de 16 kHz, que es lo que espera el modelo.
+// Lee audio o video (mp3, mp4, m4a, wav...) y lo pasa a mono de 16 kHz.
 async function decodeTo16k(f) {
-  const ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  const ac = new (window.AudioContext || window.webkitAudioContext)();
+  let buf;
   try {
-    const buf = await ctx.decodeAudioData(await f.arrayBuffer());
-    if (buf.numberOfChannels === 1) return buf.getChannelData(0);
-    const a = buf.getChannelData(0), b = buf.getChannelData(1);
-    const mono = new Float32Array(a.length);
-    for (let i = 0; i < a.length; i++) mono[i] = (a[i] + b[i]) / 2;
-    return mono;
+    buf = await ac.decodeAudioData(await f.arrayBuffer());
+  } catch (_) {
+    throw new Error('No pude leer ese archivo. Probá con MP3, M4A o WAV.');
   } finally {
-    ctx.close();
+    ac.close();
   }
+  const off = new OfflineAudioContext(1, Math.ceil(buf.duration * SR), SR);
+  const src = off.createBufferSource();
+  src.buffer = buf;
+  src.connect(off.destination);   // el destino mono mezcla los canales
+  src.start();
+  const out = await off.startRendering();
+  return out.getChannelData(0);
 }
 
 $('go').addEventListener('click', async () => {
   if (!file || busy) return;
-  busy = true;
+  const g = ++gen;
+  setBusy(true);
+  $('out').value = '';
+  try {
+    const model = await loadModel(g);
+    if (g !== gen) return;
+
+    setStatus('Leyendo el archivo...');
+    setProgress(null);
+    const audio = await decodeTo16k(file);
+    if (g !== gen) return;
+
+    const tam = PARTE * SR;
+    const total = Math.max(1, Math.ceil(audio.length / tam));
+    const partes = [];
+    for (let i = 0; i < total; i++) {
+      if (g !== gen) return;
+      setStatus(`Transcribiendo: parte ${i + 1} de ${total}`);
+      setProgress(i / total);
+      const trozo = audio.subarray(i * tam, Math.min(audio.length, (i + 1) * tam));
+      const r = await model(trozo);
+      const t = (r.text || '').trim();
+      if (t) partes.push(t);
+      $('out').value = partes.join('\n');
+      await new Promise(res => setTimeout(res, 0)); // deja respirar a la interfaz
+    }
+    if (g !== gen) return;
+
+    setProgress(1);
+    const texto = partes.join('\n');
+    setStatus(texto ? 'Listo. Revisá y corregí la letra si hace falta.' : 'No se detectó voz en el archivo.');
+  } catch (err) {
+    console.error(err);
+    if (g === gen) setStatus('Error: ' + (err.message || err));
+  } finally {
+    if (g === gen) {
+      setBusy(false);
+      hideProgress();
+    }
+  }
+});
+
+$('reset').addEventListener('click', () => {
+  gen++;                 // descarta cualquier transcripción en curso
+  busy = false;
+  file = null;
+  $('file').value = '';
+  $('fname').textContent = 'Tocá para elegir un audio o video (MP3, MP4, M4A, WAV)';
+  $('out').value = '';
   $('go').disabled = true;
   $('copy').disabled = true;
   $('dl').disabled = true;
-  try {
-    const model = await loadModel();
-
-    setStatus('Leyendo el audio...');
-    const audio = await decodeTo16k(file);
-
-    setStatus('Transcribiendo... puede tardar varios minutos en canciones largas.');
-    $('prog').hidden = false;
-    $('prog').removeAttribute('value'); // barra indeterminada mientras transcribe
-
-    const res = await model(audio, { chunk_length_s: 30, stride_length_s: 5 });
-    const text = (res.text || '').trim();
-    $('out').value = text;
-    $('copy').disabled = !text;
-    $('dl').disabled = !text;
-    setStatus(text ? 'Listo. Revisá y corregí la letra si hace falta.' : 'No se detectó voz en el audio.');
-  } catch (err) {
-    console.error(err);
-    setStatus('Error: ' + (err.message || err));
-  } finally {
-    busy = false;
-    $('go').disabled = !file;
-    $('prog').hidden = true;
-  }
+  hideProgress();
+  setStatus('Listo para una nueva transcripción.');
 });
 
 $('copy').addEventListener('click', async () => {
@@ -136,11 +192,17 @@ $('copy').addEventListener('click', async () => {
 });
 
 $('dl').addEventListener('click', () => {
-  const name = (file ? file.name.replace(/\.[^.]+$/, '') : 'letra') + '.txt';
+  const nombre = (file ? file.name.replace(/\.[^.]+$/, '') : 'letra') + '.txt';
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([$('out').value], { type: 'text/plain' }));
-  a.download = name;
+  a.download = nombre;
   a.click();
+});
+
+$('out').addEventListener('input', () => {
+  const hay = !!$('out').value;
+  $('copy').disabled = !hay || busy;
+  $('dl').disabled = !hay || busy;
 });
 </script>
 </body>
